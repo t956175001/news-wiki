@@ -168,7 +168,7 @@ class GraphView(APIView):
                 "days",
                 OpenApiTypes.INT,
                 description=(
-                    f"只保留最近这么多天的关系，默认 {DEFAULT_DAYS}；传 0 取全部历史。"
+                    f"只保留最近这么多天的关系；传 0 取全部历史，默认 {DEFAULT_DAYS}。"
                     "按**文章发布时间**算，不是抽取时间——积压是倒序消化的，"
                     "抽取时间会把两个月前的旧闻算成今天的新闻。"
                 ),

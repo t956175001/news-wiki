@@ -582,6 +582,16 @@ def test_days_zero_means_the_whole_history(client, entry):
     assert "旧实体90" in names
 
 
+def test_the_default_view_covers_the_whole_history(client, entry):
+    """ADR-021. With a window as the default, a pause in the daily run longer
+    than the window emptied the default graph although the data was all there."""
+    _dated_edge(entry, days_ago=90)
+
+    names = {node["name"] for node in client.get("/api/v1/wiki/graph/").json()["nodes"]}
+
+    assert "旧实体90" in names
+
+
 def test_the_window_reads_the_article_date_not_the_extraction_date(client, entry):
     """Extraction happens whenever the backlog gets to an article, so
     `Linkage.created_at` would report a two-month-old story as today's news."""

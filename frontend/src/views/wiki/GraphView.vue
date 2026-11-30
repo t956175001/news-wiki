@@ -29,8 +29,9 @@ const DEPTH_OPTIONS = [
 // Mirrors the API's own default (graph.py::DEFAULT_EXCLUDED_PREDICATES). `涉及`
 // labelled 17% of the live graph's edges and asserts nothing; see ADR-019.
 const DEFAULT_HIDDEN_PREDICATES = ['涉及']
-// Mirrors graph.py::DEFAULT_DAYS. 0 is "all of it".
-const DEFAULT_DAYS = 30
+// Mirrors graph.py::DEFAULT_DAYS. 0 is "all of it". The filter-discovery call
+// omits `days` and so reads the API's default — the two have to agree.
+const DEFAULT_DAYS = 0
 const DAYS_OPTIONS = [
   { value: 7, label: '近 7 天' },
   { value: 30, label: '近 30 天' },
@@ -84,7 +85,8 @@ function readQuery() {
       ? asList(query.exclude_predicate)
       : [...DEFAULT_HIDDEN_PREDICATES]
   // `days=0` is meaningful (all history), so `Number(...) || DEFAULT` would be
-  // wrong here — it would silently turn the widest view into the default one.
+  // wrong here whenever the default is not 0 — it would silently turn the
+  // widest view into the default one.
   days.value = query.days === undefined ? DEFAULT_DAYS : Number(query.days) || 0
 }
 

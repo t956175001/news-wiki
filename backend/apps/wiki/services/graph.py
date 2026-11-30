@@ -62,7 +62,12 @@ DEFAULT_EXCLUDED_PREDICATES: tuple[str, ...] = ("涉及",)
 # *article's* publish time, not on when extraction happened — the backlog is
 # drained newest-first and can run days behind, so `Linkage.created_at` would
 # report a two-month-old story as today's news. See ADR-019.
-DEFAULT_DAYS = 30
+#
+# The default is the whole history all the same. A window as the default
+# assumes the daily run keeps feeding it; once the run had been idle for longer
+# than the window, the default graph was empty although nothing had been lost.
+# The window stays available for anyone who asks for it. See ADR-021.
+DEFAULT_DAYS = 0
 
 
 def symbol_size(value: int) -> int:

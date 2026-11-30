@@ -192,10 +192,21 @@ describe('GraphView node clicks', () => {
     expect(wrapper.text()).toContain('以 混合专家模型 为中心的关系网络')
   })
 
-  it('asks for the default time window, matching the API', async () => {
+  it('asks for the whole history by default, matching the API', async () => {
+    // A window as the default left the page empty once the daily run had not
+    // fed it for longer than the window. See ADR-021.
     await mountAt('/graph')
 
+    expect(lastGraphCall()).toMatchObject({ days: 0 })
+  })
+
+  it('keeps a 30-day window in the URL, so a shared link to it still means 30 days', async () => {
+    // 30 used to be the default and was therefore left out of the URL; now it
+    // is a choice like any other and has to survive the round trip.
+    const { router } = await mountAt('/graph?days=30')
+
     expect(lastGraphCall()).toMatchObject({ days: 30 })
+    expect(router.currentRoute.value.query.days).toBe('30')
   })
 
   it('asks for the default node limit, matching the API', async () => {
@@ -216,9 +227,9 @@ describe('GraphView node clicks', () => {
     expect(router.currentRoute.value.query.limit).toBeUndefined()
   })
 
-  it('keeps days=0 meaning all history rather than falling back to the default', async () => {
-    // `Number(query.days) || DEFAULT` would turn the widest view into the
-    // narrower default — the one value where the falsy shortcut is a bug.
+  it('keeps days=0 meaning all history', async () => {
+    // Links shared while 30 was the default spell out `days=0` for the full
+    // view; they must keep opening it.
     await mountAt('/graph?days=0')
 
     expect(lastGraphCall()).toMatchObject({ days: 0 })
