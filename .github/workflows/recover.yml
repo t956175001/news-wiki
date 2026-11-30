@@ -1,0 +1,52 @@
+name: recover
+
+# Brings the stack back up from images already on the VPS, without building.
+#
+# Exists because deploy.yml builds on the server, and the server is a 2 GB box:
+# on 2026-11-30 a frontend build and a from-scratch Python stage ran at the same
+# time, the machine stalled for the whole 30-minute window, and the API went
+# down with it. Getting the site back should not depend on the step that broke
+# it, nor on someone being able to reach the box by SSH. Manual trigger only.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    steps:
+      # Same pinned commit as deploy.yml, for the same reason: this step is
+      # handed the VPS private key.
+      - uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          command_timeout: 10m
+          script: |
+            cd ~/news-wiki/deploy
+            C="docker compose -f docker-compose.prod.yml --env-file ../.env"
+
+            # State first, so the log shows what the box looked like before
+            # anything was touched — that is the half that explains the outage.
+            echo "== host"; uptime; free -h; df -h / | tail -1
+            echo "== images"
+            docker images --format '{{.Repository}}:{{.Tag}}  {{.ID}}  {{.CreatedAt}}' | head -8
+            echo "== containers before"; $C ps -a
+
+            # --no-build is the point of this workflow: start from whatever
+            # image is already there, never from a build.
+            $C up -d --no-build
+
+            echo "== waiting for the API"
+            ok=1
+            for i in $(seq 1 18); do
+              if $C exec -T web curl -fsS http://localhost:8000/api/v1/health/; then ok=0; echo; break; fi
+              sleep 10
+            done
+
+            echo "== containers after"; $C ps -a
+            echo "== web log"; $C logs --tail 40 web
+            exit $ok
