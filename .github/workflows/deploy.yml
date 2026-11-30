@@ -12,43 +12,131 @@ on:
 permissions:
   contents: read
 
+# Two deploys must never interleave: the second would retag the image while the
+# first is still switching containers over to it.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  # The commit CI just passed, or main's head for a manual run. Built, shipped
+  # and checked out as one value so the image and the compose file / Caddyfile
+  # on the server always come from the same commit.
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  IMAGE_REPO: ghcr.io/${{ github.repository }}
+
 jobs:
-  deploy:
+  # The image is built here, not on the VPS. The VPS is a 2 GB box that also
+  # runs Postgres, gunicorn and Caddy, and building on it went from slow to
+  # fatal: the deploy of 2026-11-30 ran the frontend build and a from-scratch
+  # Python stage at the same time, the machine stopped responding about seven
+  # seconds in, and the site stayed down until the instance was rebooted from
+  # the console. A runner has several times the memory and nothing to take down.
+  # See ADR-022.
+  build:
     runs-on: ubuntu-latest
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Build and push the web image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            -t "$IMAGE_REPO:$SHA" -t "$IMAGE_REPO:latest" .
+          docker push "$IMAGE_REPO:$SHA"
+          docker push "$IMAGE_REPO:latest"
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
     steps:
       # Pinned to a commit, not the v1 tag: this repo is public and this step
       # gets handed the VPS private key, so a moved tag would be a way to run
       # someone else's code with it. SHA is appleboy/ssh-action v1.2.5.
       - uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
+        env:
+          # The job's own token, valid only while this job runs: the VPS needs
+          # no stored registry credential, and the image can stay private.
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          # The action's default is 10m, and the frontend build on this box
-          # takes most of it: the last deploy that touched frontend/ finished in
-          # 9m33s, the next one ran 27s longer and was cut off mid-`vite build`.
-          # That cut is worse than a plain failure. `up -d --build` is one
-          # command, so the containers were never restarted — and BuildKit lives
-          # in dockerd, so killing the SSH client does not stop the build. The
-          # site went down under a build that no longer had anyone waiting on it.
-          # 30m is head-room, not a target; if a deploy ever needs it, the
-          # frontend build belongs in CI as an artifact instead of on this VPS.
-          command_timeout: 30m
+          envs: GHCR_TOKEN,GHCR_USER,SHA,IMAGE_REPO
+          # Pulling and switching takes a minute or two. The limit is no longer
+          # sized around a build; it only has to catch a hung box.
+          command_timeout: 10m
           script: |
             # Without this the script runs every line regardless of the last
             # one's exit code, and the job still reports success. A failed
             # `migrate` shipped exactly that way once: green tick, broken site.
             set -e
-            cd ~/news-wiki
-            git pull --ff-only
-            cd deploy
-            docker compose -f docker-compose.prod.yml --env-file ../.env up -d --build
-            docker compose -f docker-compose.prod.yml exec -T web python manage.py migrate --noinput
+            IMAGE="$IMAGE_REPO:$SHA"
+            cd ~/news-wiki/deploy
+            C="docker compose -f docker-compose.prod.yml --env-file ../.env"
+
+            # 1. Fetch the image. Nothing on the box has changed yet, so any
+            #    failure up to step 4 leaves the running site exactly as it was.
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            docker pull "$IMAGE"
+            docker logout ghcr.io
+
+            # 2. Prove it starts on this host before anything is switched to it:
+            #    right CPU architecture, prod settings import, app registry
+            #    loads. Placeholders as in the Dockerfile's collectstatic, and
+            #    not `--env-file ../.env`: docker reads that file literally, so
+            #    the inline `# comments` .env.example teaches would become part
+            #    of the values. `check` does not touch the database.
+            docker run --rm -e DJANGO_ENV=prod -e SECRET_KEY=smoke-only \
+              -e DATABASE_URL=sqlite:///smoke.sqlite3 "$IMAGE" python manage.py check
+
+            # 3. Compose runs `news-wiki-web:current`, a local name, so that
+            #    recover.yml and any hand-typed `up -d` start exactly what this
+            #    deploy started, without needing to know a commit. The image it
+            #    replaces is kept as `previous` for recover.yml's rollback. The
+            #    `deploy-web` fallback covers the one deploy that moves off the
+            #    old on-box build, whose image had that implicit name.
+            docker tag news-wiki-web:current news-wiki-web:previous 2>/dev/null \
+              || docker tag deploy-web:latest news-wiki-web:previous 2>/dev/null \
+              || true
+            docker tag "$IMAGE" news-wiki-web:current
+            docker rmi "$IMAGE" >/dev/null
+
+            # 4. The compose file and Caddyfile come from the same commit as the
+            #    image. ff-only, so a box that has drifted fails loudly here.
+            git -C ~/news-wiki fetch --quiet origin main
+            git -C ~/news-wiki merge --ff-only "$SHA"
+
+            # 5. Switch. Only `web` has a new image, so only `web` is recreated.
+            $C up -d --no-build
+            $C exec -T web python manage.py migrate --noinput
             # The feed list is configuration that lives in code, so it has to be
             # applied like code. Without this, editing seed_sources.py changed
             # nothing in production and the deploy still reported success.
             # Idempotent by design: it only creates missing sources, repairs
             # names, and disables the ones listed as retired.
-            docker compose -f docker-compose.prod.yml exec -T web python manage.py seed_sources
+            $C exec -T web python manage.py seed_sources
+
+            # 6. Tidy. The box no longer builds, so its build cache is dead
+            #    weight on a small disk; `deploy-web` is the pre-CI image name,
+            #    still reachable as `previous` after the first deploy.
+            docker rmi deploy-web:latest >/dev/null 2>&1 || true
             docker image prune -f
+            docker builder prune -af

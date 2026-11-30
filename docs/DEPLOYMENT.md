@@ -119,6 +119,10 @@ CI 里有同样的 `caddyfile` job，`deploy.yml` 挂在 CI 结论上，所以�
 
 ### `deploy/docker-compose.prod.yml`
 
+> **以仓库里的文件为准**。与下面这份相比，真实文件里 `web` 多了一行 `image: news-wiki-web:current`：
+> 生产镜像由 `deploy.yml` 在 CI 里构建、拉到服务器后打成这个本地名字（ADR-022）。
+> `build:` 段只作为首次部署和应急时的手动兜底。
+
 ```yaml
 services:
   db:
@@ -297,32 +301,31 @@ push / PR 触发：ruff check + ruff format --check + pytest（带 postgres serv
 
 ### `.github/workflows/deploy.yml`
 
-```yaml
-name: deploy
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+**以仓库里的文件为准**，这里只讲流程（为什么这样设计见 ADR-022）。此前这里贴过一份
+完整副本，后来和真实文件越走越远，所以不再贴。
 
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/news-wiki
-            git pull --ff-only
-            cd deploy
-            docker compose -f docker-compose.prod.yml --env-file ../.env up -d --build
-            docker compose -f docker-compose.prod.yml exec -T web python manage.py migrate --noinput
-            docker image prune -f
-```
+`CI` 在 `main` 上跑绿后经 `workflow_run` 触发，也可手动 `workflow_dispatch`。两个 job：
 
-> 建议给 `deploy.yml` 加 `needs: [ci]` 或用 `workflow_run`，确保 CI 绿了才部署。
+1. **`build`**（GitHub runner）：按 CI 通过的那个 commit 构建镜像，推到
+   `ghcr.io/<owner>/news-wiki:<sha>` 和 `:latest`。**服务器从此不构建。**
+2. **`deploy`**（SSH 到 VPS），每一步失败都会停下：
+   1. 用本 job 的临时 `GITHUB_TOKEN` 登录 ghcr 拉镜像，拉完即登出——服务器上不存任何仓库凭证，镜像可以保持私有
+   2. 冒烟测试：`docker run ... python manage.py check`，确认镜像能在这台机器上启动
+   3. 旧的 `news-wiki-web:current` 改名为 `previous`，新镜像打成 `current`
+   4. 服务器上的代码（compose 文件、Caddyfile）快进到**同一个 commit**
+   5. `up -d --no-build` 切换（只有 `web` 会被重建）→ `migrate` → `seed_sources`
+   6. 清理悬空镜像和旧的构建缓存
+
+第 1–3 步不动运行中的服务，所以拉取或冒烟测试失败时，线上保持原样。
+
+### `.github/workflows/recover.yml`
+
+**只能手动触发**，不构建，用服务器上已有的镜像把整套服务拉起来，并先打印内存、磁盘、镜像、容器状态。
+勾选 `rollback` 时改为启动上一次部署前的镜像（`news-wiki-web:previous`）。
+进不了服务器、也登不上云控制台时，这是唯一能远程救站的手段。
+
+> 服务器内存耗尽时 TCP 能连上，但 SSH 握手不会回应——`recover` 会一直卡到 job 超时（15 分钟）。
+> 这种情况只能从云控制台（或「阿里云」App）重启实例；重启后容器会自动拉起，再跑一次 `recover` 确认。
 
 ### `.github/workflows/cron-daily.yml`
 
@@ -366,6 +369,11 @@ $C restart web                           # 重启后端
 $C exec web python manage.py shell       # Django shell
 
 ```
+
+**回滚**：GitHub Actions → `recover` → 勾选 `rollback` → Run。它把 `news-wiki-web:previous`
+重新标成 `current` 再 `up -d --no-build`，不需要登录服务器。只保留一代；更早的版本在 ghcr 上按 commit 存着。
+
+**不要在服务器上 `up -d --build`**，除非是首次部署：2G 的机器在构建时会卡死（ADR-022）。
 
 ### 备份与恢复
 

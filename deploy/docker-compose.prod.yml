@@ -25,6 +25,11 @@ services:
       retries: 5
 
   web:
+    # Built in CI and pulled by .github/workflows/deploy.yml, which tags it under
+    # this local name; recover.yml and any hand-typed `up -d` therefore start the
+    # image the last deploy started. `build` stays only as a manual fallback —
+    # building on this box is what took the site down on 2026-11-30 (ADR-022).
+    image: news-wiki-web:current
     build:
       context: ..
       dockerfile: Dockerfile
